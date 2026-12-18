@@ -1,12 +1,11 @@
 package bot
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"os/exec"
 	"strings"
-
-	"encoding/json"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
@@ -25,7 +24,6 @@ func (b *Bot) onApplicationCommand(e *events.ApplicationCommandInteractionCreate
 		return
 	}
 
-	// Откладываем ответ, чтобы Discord не завершил interaction по тайм-ауту.
 	if err := e.DeferCreateMessage(true); err != nil {
 		log.Printf("Ошибка deferred-ответа: %v", err)
 		return
@@ -33,7 +31,6 @@ func (b *Bot) onApplicationCommand(e *events.ApplicationCommandInteractionCreate
 
 	query := data.String("query")
 
-	// Команда доступна только на сервере.
 	guildIDPtr := e.GuildID()
 	if guildIDPtr == nil {
 		b.followup(e, "❌ Команда доступна только на сервере.")
@@ -43,23 +40,30 @@ func (b *Bot) onApplicationCommand(e *events.ApplicationCommandInteractionCreate
 	guildID := *guildIDPtr
 	userID := e.User().ID
 
-	// Проверяем, находится ли пользователь в голосовом канале.
+	// Получаем голосовое состояние пользователя.
 	vs, ok := b.Client.Caches.VoiceState(guildID, userID)
-	if !ok || vs.ChannelID == 0 {
+
+	if !ok || vs.ChannelID == nil {
 		b.followup(e, "❌ Вы должны находиться в голосовом канале.")
 		return
 	}
 
+	// Разыменовываем указатель ChannelID.
+	channelID := *vs.ChannelID
+
 	q := b.getQueue(guildID)
 
 	// Если передана ссылка, добавляем её в очередь.
-	if strings.HasPrefix(query, "http://") || strings.HasPrefix(query, "https://") {
+	if strings.HasPrefix(query, "http://") ||
+		strings.HasPrefix(query, "https://") {
+
 		q.Enqueue(Track{
 			URL:   query,
 			Title: query,
 		})
 
-		b.ensurePlaying(guildID, vs.ChannelID, q)
+		b.ensurePlaying(guildID, channelID, q)
+
 		b.followup(e, fmt.Sprintf("➕ Добавлено в очередь: %s", query))
 		return
 	}
@@ -78,6 +82,7 @@ func (b *Bot) onApplicationCommand(e *events.ApplicationCommandInteractionCreate
 	}
 
 	var sb strings.Builder
+
 	sb.WriteString("🔍 Найденные треки:\n")
 
 	for idx, result := range results {
@@ -164,7 +169,10 @@ func searchYouTube(query string, limit int) ([]SearchResult, error) {
 }
 
 // followup отправляет сообщение после deferred-ответа.
-func (b *Bot) followup(e *events.ApplicationCommandInteractionCreate, content string) {
+func (b *Bot) followup(
+	e *events.ApplicationCommandInteractionCreate,
+	content string,
+) {
 	_, err := b.Client.Rest.CreateFollowupMessage(
 		e.ApplicationID(),
 		e.Token(),

@@ -51,8 +51,7 @@ func (q *Queue) Len() int {
 	return len(q.items)
 }
 
-// getQueue возвращает очередь сервера.
-// Если очереди ещё нет, создаёт её.
+// getQueue возвращает очередь сервера или создаёт новую.
 func (b *Bot) getQueue(guildID snowflake.ID) *Queue {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -68,7 +67,7 @@ func (b *Bot) getQueue(guildID snowflake.ID) *Queue {
 }
 
 // ensurePlaying запускает воспроизведение,
-// если для сервера оно ещё не запущено.
+// если оно ещё не запущено на этом сервере.
 func (b *Bot) ensurePlaying(
 	guildID snowflake.ID,
 	channelID snowflake.ID,
@@ -99,19 +98,16 @@ func (b *Bot) playLoop(
 		b.mu.Unlock()
 	}()
 
-	// Получаем голосовое соединение.
 	conn := b.Client.VoiceManager.CreateConn(guildID)
 
 	ctx := context.Background()
 
-	// Подключаемся к голосовому каналу.
 	if err := conn.Open(ctx, channelID, false, false); err != nil {
 		log.Printf("Не удалось подключиться к каналу: %v", err)
 		return
 	}
 
-	// Закрываем соединение после завершения воспроизведения.
-	defer conn.Close()
+	defer conn.Close(ctx)
 
 	for {
 		track, ok := q.Dequeue()

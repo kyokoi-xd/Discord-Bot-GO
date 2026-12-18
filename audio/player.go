@@ -6,25 +6,86 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/disgoorg/disgo/voice"
 	"github.com/jj11hh/opus"
 )
 
-func PlayTrackDisgo(conn voice.Conn, url string) error {
-	audioURL, err := getAudioURL(url)
+// executablePath возвращает абсолютный путь к программе
+// относительно корневой папки проекта.
+func executablePath(relativePath string) (string, error) {
+	workingDir, err := os.Getwd()
 	if err != nil {
-		return fmt.Errorf("получение аудиоссылки через yt-dlp: %w", err)
+		return "", fmt.Errorf("получение рабочей папки: %w", err)
 	}
 
-	ctx := context.Background()
+	path, err := filepath.Abs(filepath.Join(workingDir, relativePath))
+	if err != nil {
+		return "", fmt.Errorf("получение абсолютного пути: %w", err)
+	}
 
+	if _, err := os.Stat(path); err != nil {
+		return "", fmt.Errorf("файл %s не найден: %w", path, err)
+	}
+
+	return path, nil
+}
+
+// PlayTrackDisgo воспроизводит аудио в голосовом канале Discord.
+func PlayTrackDisgo(conn voice.Conn, url string) error {
+	log.Println("[AUDIO] Подготавливаем аудиопоток")
+
+	// Получаем путь к yt-dlp.
+	ytDlpPath, err := executablePath(
+		filepath.Join("yt-dlp", "yt-dlp.exe"),
+	)
+	if err != nil {
+		return err
+	}
+
+	// Получаем путь к FFmpeg.
+	ffmpegPath, err := executablePath(
+		filepath.Join("ffmpeg", "bin", "ffmpeg.exe"),
+	)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// yt-dlp загружает аудио и передаёт его в stdout.
+	ytCmd := exec.CommandContext(
+		ctx,
+		ytDlpPath,
+		"--no-playlist",
+		"--no-warnings",
+		"--no-progress",
+		"--quiet",
+		"-f", "bestaudio",
+		"-o", "-",
+		url,
+	)
+
+	ytStdout, err := ytCmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("создание stdout yt-dlp: %w", err)
+	}
+
+	var ytStderr bytes.Buffer
+	ytCmd.Stderr = &ytStderr
+
+	// FFmpeg получает аудиопоток через stdin.
 	ffmpegCmd := exec.CommandContext(
 		ctx,
-		"ffmpeg",
-		"-i", audioURL,
+		ffmpegPath,
+		"-i", "pipe:0",
 		"-f", "s16le",
 		"-ar", "48000",
 		"-ac", "2",
@@ -32,24 +93,104 @@ func PlayTrackDisgo(conn voice.Conn, url string) error {
 		"pipe:1",
 	)
 
+	ffmpegStdin, err := ffmpegCmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("создание stdin FFmpeg: %w", err)
+	}
+
 	stdout, err := ffmpegCmd.StdoutPipe()
 	if err != nil {
-		return fmt.Errorf("создание stdout ffmpeg: %w", err)
+		return fmt.Errorf("создание stdout FFmpeg: %w", err)
 	}
 
-	var stderr bytes.Buffer
-	ffmpegCmd.Stderr = &stderr
+	var ffmpegStderr bytes.Buffer
+	ffmpegCmd.Stderr = &ffmpegStderr
+
+	// Запускаем yt-dlp.
+	log.Println("[AUDIO] Запускаем yt-dlp")
+
+	if err := ytCmd.Start(); err != nil {
+		return fmt.Errorf("запуск yt-dlp: %w", err)
+	}
+
+	ytStarted := true
+	ytWaited := false
+
+	ffmpegStarted := false
+	ffmpegWaited := false
+
+	// При досрочном завершении функции останавливаем процессы.
+	defer func() {
+		cancel()
+
+		if ytStarted && !ytWaited {
+			_ = ytCmd.Process.Kill()
+			_ = ytCmd.Wait()
+		}
+
+		if ffmpegStarted && !ffmpegWaited {
+			_ = ffmpegCmd.Process.Kill()
+			_ = ffmpegCmd.Wait()
+		}
+	}()
+
+	// Запускаем FFmpeg.
+	log.Println("[AUDIO] Запускаем FFmpeg")
 
 	if err := ffmpegCmd.Start(); err != nil {
-		return fmt.Errorf("запуск ffmpeg: %w", err)
+		return fmt.Errorf("запуск FFmpeg: %w", err)
 	}
 
+	ffmpegStarted = true
+
+	// Передаём данные из stdout yt-dlp в stdin FFmpeg.
+	copyDone := make(chan error, 1)
+
+	go func() {
+		_, copyErr := io.Copy(ffmpegStdin, ytStdout)
+		closeErr := ffmpegStdin.Close()
+
+		if copyErr != nil {
+			copyDone <- copyErr
+			return
+		}
+
+		copyDone <- closeErr
+	}()
+
+	log.Println("[AUDIO] Поток передаётся в FFmpeg")
+	log.Println("[AUDIO] FFmpeg запущен, читаем PCM")
+
+	// Создаём Opus-кодировщик.
 	encoder, err := opus.NewEncoder(48000, 2, opus.AppVoIP)
 	if err != nil {
-		_ = ffmpegCmd.Process.Kill()
-		_ = ffmpegCmd.Wait()
 		return fmt.Errorf("создание Opus-кодировщика: %w", err)
 	}
+
+	// Ждём готовности DAVE перед отправкой аудио.
+	deadline := time.After(15 * time.Second)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for !conn.DAVE().Ready() {
+		select {
+		case <-deadline:
+			return fmt.Errorf("DAVE-сессия не стала готова за 15 секунд")
+
+		case <-ticker.C:
+
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	log.Println("DAVE готова к отправке аудио")
+
+	if err := conn.SetSpeaking(ctx, voice.SpeakingFlagMicrophone); err != nil {
+		return fmt.Errorf("установка speaking-флага: %w", err)
+	}
+
+	defer conn.SetSpeaking(ctx, voice.SpeakingFlagNone)
 
 	const (
 		frameSamplesPerChannel = 960
@@ -57,37 +198,64 @@ func PlayTrackDisgo(conn voice.Conn, url string) error {
 		bytesPerSample         = 2
 	)
 
-	pcmBytes := make([]byte, frameSamplesPerChannel*channels*bytesPerSample)
+	// Один PCM-фрейм: 20 мс, 48 кГц, 2 канала, 16 бит.
+	pcmBytes := make([]byte,
+		frameSamplesPerChannel*channels*bytesPerSample,
+	)
+
 	pcmInt16 := make([]int16, frameSamplesPerChannel*channels)
 	opusBuf := make([]byte, 4000)
 
+	// Читаем PCM и отправляем его в Discord.
 	for {
 		n, readErr := io.ReadFull(stdout, pcmBytes)
 
 		if n > 0 {
-			samples := n / bytesPerSample
-
-			for i := 0; i < samples; i++ {
-				pcmInt16[i] = int16(
-					binary.LittleEndian.Uint16(
-						pcmBytes[2*i : 2*i+2],
-					),
-				)
-			}
-
-			// Кодируем только полный аудиокадр.
+			// Кодируем только полностью заполненный PCM-фрейм.
 			if n == len(pcmBytes) {
+				for i := 0; i < len(pcmInt16); i++ {
+					pcmInt16[i] = int16(
+						binary.LittleEndian.Uint16(
+							pcmBytes[2*i : 2*i+2],
+						),
+					)
+				}
+
 				encodedBytes, encodeErr := encoder.Encode(
 					pcmInt16,
 					opusBuf,
 				)
 				if encodeErr != nil {
-					_ = ffmpegCmd.Process.Kill()
-					_ = ffmpegCmd.Wait()
 					return fmt.Errorf("кодирование Opus: %w", encodeErr)
 				}
 
-				_ = encodedBytes
+				if encodedBytes == 0 {
+					return fmt.Errorf("Opus-кодировщик вернул пустой фрейм")
+				}
+
+				// Отправляем Opus-фрейм через Discord voice connection.
+				written, writeErr := conn.UDP().Write(
+					opusBuf[:encodedBytes],
+				)
+				if writeErr != nil {
+					return fmt.Errorf("отправка Opus: %w", writeErr)
+				}
+
+				if written != encodedBytes {
+					return fmt.Errorf(
+						"отправлено %d байт из %d",
+						written,
+						encodedBytes,
+					)
+				}
+
+				// Интервал между аудиофреймами — 20 мс.
+				select {
+				case <-time.After(20 * time.Millisecond):
+
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 		}
 
@@ -96,42 +264,48 @@ func PlayTrackDisgo(conn voice.Conn, url string) error {
 				break
 			}
 
-			_ = ffmpegCmd.Process.Kill()
-			_ = ffmpegCmd.Wait()
 			return fmt.Errorf("чтение PCM: %w", readErr)
 		}
 	}
 
-	if err := ffmpegCmd.Wait(); err != nil {
+	// Ждём завершения передачи данных yt-dlp в FFmpeg.
+	copyErr := <-copyDone
+
+	// Дожидаемся завершения FFmpeg.
+	ffmpegErr := ffmpegCmd.Wait()
+	ffmpegWaited = true
+
+	// Дожидаемся завершения yt-dlp.
+	ytErr := ytCmd.Wait()
+	ytWaited = true
+
+	// Проверяем результат работы yt-dlp.
+	if ytErr != nil {
 		return fmt.Errorf(
-			"ffmpeg завершился с ошибкой: %w; stderr: %s",
-			err,
-			strings.TrimSpace(stderr.String()),
+			"ошибка yt-dlp: %w; stderr: %s",
+			ytErr,
+			strings.TrimSpace(ytStderr.String()),
 		)
 	}
 
-	return fmt.Errorf(
-		"аудиоданные получены и закодированы, но отправка Opus через корректный voice API ещё не реализована",
-	)
-}
-
-func getAudioURL(pageURL string) (string, error) {
-	cmd := exec.Command(
-		"yt-dlp",
-		"-f", "bestaudio",
-		"-g",
-		pageURL,
-	)
-
-	output, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("запуск yt-dlp: %w", err)
+	// Проверяем передачу данных между процессами.
+	if copyErr != nil {
+		return fmt.Errorf(
+			"передача аудио в FFmpeg: %w",
+			copyErr,
+		)
 	}
 
-	audioURL := strings.TrimSpace(string(output))
-	if audioURL == "" {
-		return "", fmt.Errorf("yt-dlp вернул пустую ссылку")
+	// Проверяем результат работы FFmpeg.
+	if ffmpegErr != nil {
+		return fmt.Errorf(
+			"ошибка FFmpeg: %w; stderr: %s",
+			ffmpegErr,
+			strings.TrimSpace(ffmpegStderr.String()),
+		)
 	}
 
-	return audioURL, nil
+	log.Println("[AUDIO] Воспроизведение завершено")
+
+	return nil
 }
